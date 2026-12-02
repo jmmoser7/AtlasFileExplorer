@@ -325,6 +325,28 @@ fn live_session_cannot_be_loaded_or_dismissed_even_with_an_entry() {
     assert_eq!(store.0.load(&entry).unwrap().name, "Live");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn forked_descriptor_cannot_extend_a_finished_recovery_lock() {
+    let store = TestStore::new();
+    let session = store.0.begin_session().unwrap();
+    let entry = session.write(1, None, &SlateDoc::new("Closed"), 3).unwrap();
+    let directory = session.directory.clone();
+    // dup and fork share the same open file description on Linux.
+    let inherited_writer = session._guard.0.try_clone().unwrap();
+    drop(session);
+    let scanner = inactive_guard(&directory).unwrap().expect("writer exited");
+    let inherited_scanner = scanner.0.try_clone().unwrap();
+    drop(inherited_writer);
+    assert_eq!(
+        store.0.load(&entry).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    drop(scanner);
+    assert_eq!(store.0.load(&entry).unwrap().name, "Closed");
+    drop(inherited_scanner);
+}
+
 #[test]
 fn future_workbook_version_is_rejected_through_canonical_decoder() {
     let store = TestStore::new();

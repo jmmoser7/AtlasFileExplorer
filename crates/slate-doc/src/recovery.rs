@@ -51,7 +51,28 @@ pub struct RecoverySession {
     directory: PathBuf,
     session: String,
     sequence: AtomicU64,
-    _guard: File,
+    _guard: RecoveryGuard,
+}
+
+#[derive(Debug)]
+struct RecoveryGuard(File);
+
+impl RecoveryGuard {
+    fn try_acquire(file: File) -> io::Result<Option<Self>> {
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self(file))),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(error),
+        }
+    }
+}
+
+impl Drop for RecoveryGuard {
+    fn drop(&mut self) {
+        // A forked child can still hold a duplicate descriptor before exec.
+        // Release the lock at the end of this owner's operation.
+        let _ = self.0.unlock();
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,14 +116,10 @@ impl RecoveryStore {
                         .write(true)
                         .create_new(true)
                         .open(directory.join(GUARD))?;
-                    match guard.try_lock() {
-                        Ok(()) => {}
-                        // A discovery scan may briefly lock the just-created
-                        // empty run. Reserve another run instead of disabling
-                        // recovery because of that startup race.
-                        Err(TryLockError::WouldBlock) => continue,
-                        Err(TryLockError::Error(error)) => return Err(error),
-                    }
+                    // Discovery may briefly hold the just-created empty run.
+                    let Some(guard) = RecoveryGuard::try_acquire(guard)? else {
+                        continue;
+                    };
                     return Ok(RecoverySession {
                         directory,
                         session,
@@ -303,15 +320,11 @@ fn ensure_regular(path: &Path, directory: bool) -> io::Result<()> {
     Ok(())
 }
 
-fn inactive_guard(directory: &Path) -> io::Result<Option<File>> {
+fn inactive_guard(directory: &Path) -> io::Result<Option<RecoveryGuard>> {
     let path = directory.join(GUARD);
     ensure_regular(&path, false)?;
     let guard = OpenOptions::new().read(true).write(true).open(path)?;
-    match guard.try_lock() {
-        Ok(()) => Ok(Some(guard)),
-        Err(TryLockError::WouldBlock) => Ok(None),
-        Err(TryLockError::Error(error)) => Err(error),
-    }
+    RecoveryGuard::try_acquire(guard)
 }
 
 fn tab_paths(directory: &Path, tab: u64) -> io::Result<Vec<PathBuf>> {

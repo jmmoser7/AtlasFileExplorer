@@ -1,4 +1,6 @@
+use super::sheet::paint_sheet_tile;
 use super::*;
+use atlas_core::pack_sheet::SheetTile;
 use eframe::egui::{self, LayerId};
 
 #[derive(Default)]
