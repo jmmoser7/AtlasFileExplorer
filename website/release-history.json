@@ -1,5 +1,22 @@
 [
   {
+    "tag": "v1.0.15",
+    "date": "2026-12-02",
+    "download": "https://github.com/jmmoser7/AtlasFileExplorer/releases/download/v1.0.15/AtlasSuite-stable-Setup.exe",
+    "patches": [
+      "File Atlas refreshes cached Adobe thumbnails after upgrading while preserving warmed thumbnails for other file types."
+    ],
+    "regression_fixes": [
+      "The filter toolbar stays visible when you click the nearby canvas. Ctrl+F opens Basic filters and focuses search.",
+      "Folder warming finishes for offscreen files while you stay zoomed in. Thumbnail images remain visible at every zoom once they have loaded.",
+      "Slate releases its recovery lock when a session finishes, including when another process briefly inherits a file handle on Linux."
+    ],
+    "feature_additions": [
+      "Zoom in until a picture covers more than half the File Atlas canvas to see original-image detail with its file details hidden. Zooming out restores those details.",
+      "Photoshop PSD and PSB files can show their saved thumbnails. PDF-compatible Illustrator files can show their first page. Illustrator and InDesign files can also show a supported embedded JPEG preview or use a Windows thumbnail provider."
+    ]
+  },
+  {
     "tag": "v1.0.14",
     "date": "2026-11-19",
     "download": "https://github.com/jmmoser7/AtlasFileExplorer/releases/download/v1.0.14/AtlasSuite-stable-Setup.exe",
