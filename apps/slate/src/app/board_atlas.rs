@@ -183,15 +183,28 @@ fn canonical(path: &Path) -> PathBuf {
 
 struct SlateMapHost<'a> {
     textures: &'a HashMap<String, ThumbState>,
+    previews: &'a mut HashMap<String, super::preview::PreviewEntry>,
     entries: &'a [FileEntry],
     highlighted: &'a HashSet<u32>,
     pending: &'a mut Vec<(PathBuf, u64, i64)>,
+    full_resolution: &'a mut Vec<(PathBuf, u64, i64)>,
+    frame_no: u64,
 }
 
 impl MapMedia for SlateMapHost<'_> {
     fn texture(&mut self, file: u32) -> Option<(egui::TextureId, Vec2)> {
         let e = self.entries.get(file as usize)?;
         let key = cache_key(&e.path.to_string_lossy(), e.size, e.mtime);
+        if let Some(preview) = self.previews.get_mut(&key) {
+            if self
+                .full_resolution
+                .iter()
+                .any(|(path, size, mtime)| path == &e.path && *size == e.size && *mtime == e.mtime)
+            {
+                preview.last_used = self.frame_no;
+            }
+            return Some((preview.tex.id(), preview.tex.size_vec2()));
+        }
         match self.textures.get(&key) {
             Some(ThumbState::Ready(tex)) => Some((tex.id(), tex.size_vec2())),
             _ => None,
@@ -218,6 +231,16 @@ impl MapMedia for SlateMapHost<'_> {
 
     fn request_color(&mut self, file: u32) {
         self.request_preview(file);
+    }
+
+    fn request_full_resolution(&mut self, file: u32) {
+        self.request_preview(file);
+        let Some(e) = self.entries.get(file as usize) else {
+            return;
+        };
+        if e.family == atlas_core::types::Family::Image && !e.dead {
+            self.full_resolution.push((e.path.clone(), e.size, e.mtime));
+        }
     }
 
     fn folder_heat(&self, _dir: usize) -> Option<f32> {
@@ -763,12 +786,16 @@ impl SlateApp {
             vec![true; session.entries.len()]
         };
         let mut pending = Vec::new();
+        let mut full_resolution = Vec::new();
         {
             let mut host = SlateMapHost {
                 textures: &self.textures,
+                previews: &mut self.preview_cache,
                 entries: &session.entries,
                 highlighted: highlighted.as_ref(),
                 pending: &mut pending,
+                full_resolution: &mut full_resolution,
+                frame_no: self.frame_no,
             };
             let mut args = PaintArgs {
                 canvas: body,
@@ -799,6 +826,22 @@ impl SlateApp {
         }
         for (path, size, mtime) in pending {
             self.request_path_thumb(path, size, mtime);
+        }
+        // Admit through the existing bounded worker/cache owner after the
+        // session paint borrow ends. Local-only prevents a zoom from hydrating
+        // cloud placeholders; Slate's explicit preview settings remain in force.
+        if self.settings.preview.enabled {
+            for (path, size, mtime) in full_resolution {
+                let key = cache_key(&path.to_string_lossy(), size, mtime);
+                let _ = self.path_preview(
+                    key,
+                    path,
+                    None,
+                    atlas_core::preview::MAX_PX_MAX as f32,
+                    true,
+                    true,
+                );
+            }
         }
 
         if !scan_done {
@@ -1815,6 +1858,83 @@ mod tests {
     use crate::app::tests::Harness;
 
     mod surface;
+
+    #[test]
+    fn closeup_host_keeps_thumbnail_until_matching_preview_is_ready() {
+        let ctx = egui::Context::default();
+        let root = PathBuf::from("atlas-closeup-fixture");
+        let mut entries =
+            vec![
+                FileEntry::from_abs(&root, root.join("photo.png"), 10, 1, 0, String::new())
+                    .unwrap(),
+            ];
+        let key = cache_key(&entries[0].path.to_string_lossy(), 10, 1);
+        let pixels = egui::ColorImage::from_rgba_unmultiplied([2, 2], &[255; 16]);
+        let thumb = ctx.load_texture("atlas-thumb", pixels.clone(), egui::TextureOptions::LINEAR);
+        let sharp = ctx.load_texture(
+            "atlas-preview",
+            pixels.clone(),
+            egui::TextureOptions::LINEAR,
+        );
+        let (thumb_id, sharp_id) = (thumb.id(), sharp.id());
+        let textures = HashMap::from([(key.clone(), ThumbState::Ready(thumb))]);
+        let highlighted = HashSet::new();
+        let mut previews = HashMap::new();
+        let mut pending = Vec::new();
+        let mut full_resolution = Vec::new();
+        {
+            let mut host = SlateMapHost {
+                textures: &textures,
+                previews: &mut previews,
+                entries: &entries,
+                highlighted: &highlighted,
+                pending: &mut pending,
+                full_resolution: &mut full_resolution,
+                frame_no: 41,
+            };
+            host.request_full_resolution(0);
+            assert_eq!(host.texture(0).unwrap().0, thumb_id);
+            assert_eq!(host.full_resolution.len(), 1);
+            assert!(host.pending.is_empty(), "the existing thumb stays resident");
+        }
+        previews.insert(
+            key.clone(),
+            super::super::preview::PreviewEntry {
+                tex: sharp,
+                pixels: pixels.into(),
+                px: super::super::preview::PX_EXACT,
+                bytes: 16,
+                last_used: 0,
+            },
+        );
+        {
+            let mut host = SlateMapHost {
+                textures: &textures,
+                previews: &mut previews,
+                entries: &entries,
+                highlighted: &highlighted,
+                pending: &mut pending,
+                full_resolution: &mut full_resolution,
+                frame_no: 42,
+            };
+            assert_eq!(host.texture(0).unwrap().0, sharp_id);
+        }
+        assert_eq!(previews[&key].last_used, 42);
+        entries[0].size += 1;
+        let mut host = SlateMapHost {
+            textures: &textures,
+            previews: &mut previews,
+            entries: &entries,
+            highlighted: &highlighted,
+            pending: &mut pending,
+            full_resolution: &mut full_resolution,
+            frame_no: 43,
+        };
+        assert!(
+            host.texture(0).is_none(),
+            "a changed source cannot reuse old pixels by file ID"
+        );
+    }
 
     /// A completed in-memory scan keeps camera tests independent of workers,
     /// thumbnail I/O, and the developer's folders.

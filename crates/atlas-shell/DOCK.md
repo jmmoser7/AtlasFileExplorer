@@ -124,8 +124,13 @@ Popovers open **rightward** from a left dock and **upward** from a bottom dock.
   both states grow into the canvas so the handle stays visible.
   The hit region stays fixed throughout the animation. Hosted palettes use the same
   fade when their icon is hovered. Tune under **Readout blister**.
-  Side / below zones still collapse the bar. Pinned palettes stay and
-  drop down.
+  Side / below zones only reveal the handle on hover. They are ordinary
+  canvas targets: clicking or dragging beside the bar must not hide all its
+  icons or consume the canvas gesture. Only the visible readout-blister
+  control toggles the bar. Pinned palettes stay when it collapses. An explicit
+  application recovery command (File Atlas Ctrl+F) can reopen its Filters
+  dashboard and reveal the primary icons; ordinary frames preserve a saved,
+  deliberate collapse.
 - A single click opens the flyout in the slot a double click would pin,
   so the two gestures do not place the palette in different places.
   Already-pinned neighbors shift to make that slot, and shift back when

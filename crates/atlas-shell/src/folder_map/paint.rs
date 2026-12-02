@@ -19,6 +19,8 @@ use std::path::Path;
 use vector_ink::rails::LaneSpacing;
 
 mod agent_highlight;
+#[cfg(test)]
+mod closeup_tests;
 mod sheet;
 
 /// File Atlas default LOD buckets (percent × 0.01 → zoom).
@@ -57,6 +59,11 @@ pub trait MapMedia {
     fn texture(&mut self, file: u32) -> Option<(TextureId, Vec2)>;
     fn avg_color(&self, file: u32) -> Option<[u8; 3]>;
     fn request_preview(&mut self, file: u32);
+    /// A single image dominates the viewport. Hosts may upgrade asynchronously;
+    /// the thumbnail remains paintable until that request completes.
+    fn request_full_resolution(&mut self, file: u32) {
+        self.request_preview(file);
+    }
     fn request_color(&mut self, file: u32);
     fn folder_heat(&self, dir: usize) -> Option<f32>;
     fn is_staged(&self, rel: &str) -> bool;
@@ -92,6 +99,30 @@ pub fn lod_for(z: f32, lod_mid: usize, lod_full: usize, lod_detail: usize) -> u8
     } else {
         3
     }
+}
+
+/// Use the projected image footprint, before hiding its metadata, rather than
+/// its clipped visible area. Panning and the close-up layout cannot downgrade
+/// an already enlarged image; zooming back out restores the ordinary card.
+fn image_closeup(family: Family, image: Rect, canvas: Rect) -> bool {
+    let size = image.size();
+    let view = canvas.size();
+    family == Family::Image
+        && size.is_finite()
+        && view.is_finite()
+        && size.x > 0.0
+        && size.y > 0.0
+        && view.x > 0.0
+        && view.y > 0.0
+        && (size.x as f64 * size.y as f64) > (view.x as f64 * view.y as f64) * 0.5
+}
+
+fn contained_image(image: Vec2, bounds: Rect) -> Rect {
+    if !image.is_finite() || image.x <= 0.0 || image.y <= 0.0 {
+        return bounds;
+    }
+    let scale = (bounds.width() / image.x).min(bounds.height() / image.y);
+    Rect::from_center_size(bounds.center(), image * scale)
 }
 
 pub fn paint_tree<M: MapMedia>(
@@ -141,8 +172,9 @@ fn paint_sheet_tile<M: MapMedia>(
         SheetTile::Stack { dir, .. } => args.hover.dir == Some(dir),
     };
     let fam_color = e.family.color();
+    let closeup = matches!(tile, SheetTile::File(_)) && image_closeup(e.family, sr, args.canvas);
 
-    if args.lod == 0 {
+    if args.lod == 0 && !closeup && !atlas_core::types::wants_thumb(e.family) {
         media.request_color(f);
         let c = media
             .avg_color(f)
@@ -150,11 +182,22 @@ fn paint_sheet_tile<M: MapMedia>(
             .unwrap_or(fam_color.gamma_multiply(0.5));
         painter.rect_filled(sr, CornerRadius::ZERO, c);
     } else {
-        media.request_preview(f);
+        if closeup {
+            media.request_full_resolution(f);
+        } else {
+            media.request_preview(f);
+        }
         let mut drew = false;
         if let Some((tex, size)) = media.texture(f) {
-            let uv = sheet::cover_uv(size, sr.size());
-            painter.image(tex, sr, uv, Color32::WHITE);
+            let (image_rect, uv) = if closeup {
+                (
+                    contained_image(size, sr),
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                )
+            } else {
+                (sr, sheet::cover_uv(size, sr.size()))
+            };
+            painter.image(tex, image_rect, uv, Color32::WHITE);
             drew = true;
         }
         if !drew {
@@ -536,9 +579,7 @@ fn paint_group_preview<M: MapMedia>(
             );
             match sample {
                 Some(f) => {
-                    if args.lod >= 1 {
-                        media.request_preview(f);
-                    }
+                    media.request_preview(f);
                     if let Some((tex, size)) = media.texture(f) {
                         let uv = sheet::cover_uv(size, cell.size());
                         mp.image(tex, cell, uv, Color32::WHITE);
@@ -595,8 +636,21 @@ fn paint_file_card<M: MapMedia>(
     let selected = args.selection.contains(&f);
     let hovered = args.hover.file == Some(f);
     let lod = args.lod;
+    let detail = label_detail_active(lod, sr, args.canvas);
+    let pad = if detail { world.width() * 0.04 } else { 6.0 };
+    let thumb_h = if detail {
+        (world.height() * 0.42).min(tree::THUMB_H * 1.15)
+    } else {
+        tree::THUMB_H
+    };
+    let ordinary_thumb = Rect::from_min_size(
+        world.min + Vec2::splat(pad),
+        Vec2::new((world.width() - pad * 2.0).max(0.0), thumb_h),
+    );
+    let closeup = image_closeup(e.family, args.cam.w2s_rect(ordinary_thumb), args.canvas);
+    let show_thumbnail = atlas_core::types::wants_thumb(e.family);
 
-    if lod == 0 {
+    if lod == 0 && !closeup && !show_thumbnail {
         media.request_color(f);
         let c = media
             .avg_color(f)
@@ -646,26 +700,31 @@ fn paint_file_card<M: MapMedia>(
     painter.rect_stroke(sr, cr, border, StrokeKind::Inside);
     agent_highlight::paint(painter, sr, media.is_agent_highlighted(f), p.accent);
 
-    if lod >= 2 {
-        let detail = label_detail_active(lod, sr, args.canvas);
-        let pad = if detail { world.width() * 0.04 } else { 6.0 };
-        let thumb_h = if detail {
-            (world.height() * 0.42).min(tree::THUMB_H * 1.15)
+    if lod >= 2 || closeup || show_thumbnail {
+        let thumb_world = if closeup {
+            world.shrink(pad)
         } else {
-            tree::THUMB_H
+            ordinary_thumb
         };
-        let thumb_world = Rect::from_min_size(
-            world.min + Vec2::splat(pad),
-            Vec2::new((world.width() - pad * 2.0).max(0.0), thumb_h),
-        );
         let thumb = args.cam.w2s_rect(thumb_world);
         let tp = painter.with_clip_rect(thumb);
         tp.rect_filled(thumb, CornerRadius::ZERO, p.thumb_bg.gamma_multiply(alpha));
-        media.request_preview(f);
+        if closeup {
+            media.request_full_resolution(f);
+        } else {
+            media.request_preview(f);
+        }
         let mut drew = false;
         if let Some((tex, size)) = media.texture(f) {
-            let uv = sheet::cover_uv(size, thumb.size());
-            tp.image(tex, thumb, uv, Color32::WHITE.gamma_multiply(alpha));
+            let (image_rect, uv) = if closeup {
+                (
+                    contained_image(size, thumb),
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                )
+            } else {
+                (thumb, sheet::cover_uv(size, thumb.size()))
+            };
+            tp.image(tex, image_rect, uv, Color32::WHITE.gamma_multiply(alpha));
             drew = true;
             if e.family == Family::Video {
                 let c = thumb.max - Vec2::splat(14.0 * z);
@@ -709,13 +768,16 @@ fn paint_file_card<M: MapMedia>(
                 );
             }
         }
-        if detail {
+        if closeup {
+            // The image replaces its information strip while it dominates the
+            // viewport. Do not mutate the LOD or the normal layout used above.
+        } else if detail {
             let region = Rect::from_min_max(
                 Pos2::new(world.min.x + pad, thumb_world.max.y + pad * 0.6),
                 Pos2::new(world.max.x - pad, world.max.y - pad),
             );
             paint_file_labels_detail(painter, &e, region, sr, args.cam, fam_color, alpha, &p);
-        } else {
+        } else if lod >= 2 {
             paint_file_labels(painter, &e, world, args, fam_color, alpha);
         }
         if media.is_staged(&e.rel) {

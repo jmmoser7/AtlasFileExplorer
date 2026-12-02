@@ -50,7 +50,7 @@ fn decode<R: BufRead + Seek>(
     limits.max_image_height = limits.max_image_width;
     limits.max_alloc = Some(allocation);
     reader.limits(limits);
-    let decoder = reader.into_decoder().ok()?;
+    let mut decoder = reader.into_decoder().ok()?;
     let (w, h) = decoder.dimensions();
     if w == 0
         || h == 0
@@ -59,7 +59,13 @@ fn decode<R: BufRead + Seek>(
     {
         return None;
     }
-    let image = image::DynamicImage::from_decoder(decoder).ok()?;
+    // A high-resolution upgrade must retain the thumbnail's camera
+    // orientation rather than making portrait photographs turn sideways.
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
+    image.apply_orientation(orientation);
     let image = if w > target || h > target {
         image.thumbnail(target, target)
     } else {
@@ -102,5 +108,30 @@ mod tests {
         assert!(decode_bytes(&png(4001, 4000), 1024).is_none());
         assert!(decode_bytes(b"not an image", 1024).is_none());
         assert!(decode_bytes(&png(2, 2), 0).is_none());
+    }
+
+    #[test]
+    fn original_preview_preserves_portrait_exif_orientation_and_target_dimensions() {
+        let mut source = image::RgbImage::new(80, 40);
+        for (x, y, pixel) in source.enumerate_pixels_mut() {
+            *pixel = image::Rgb([x as u8 * 3, y as u8 * 6, 120]);
+        }
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95)
+            .encode_image(&source)
+            .unwrap();
+        let turned = crate::rasterthumb::test_support::wrap_exif_oriented(&jpeg, &jpeg, 6);
+        let expected = image::load_from_memory(&jpeg).unwrap().to_rgba8();
+        let (width, height, pixels) = decode_bytes(&turned, 1024).unwrap();
+        assert_eq!((width, height), (40, 80));
+        assert_eq!(&pixels[..4], &expected.get_pixel(0, 39).0);
+        assert_eq!(
+            decode_bytes(&turned, 32).map(|(w, h, _)| (w, h)),
+            Some((16, 32))
+        );
+        assert_eq!(
+            decode_bytes(&jpeg, 32).map(|(w, h, _)| (w, h)),
+            Some((32, 16))
+        );
     }
 }

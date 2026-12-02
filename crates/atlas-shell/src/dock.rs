@@ -319,6 +319,9 @@ struct DockState {
     pan_hold: bool,
     /// Primary icon bar tucked into a readout blister. Pinned palettes stay.
     bar_collapsed: bool,
+    /// Explicit commands override restored bar state, including before the
+    /// dock's first paint. Ordinary frames still honor the saved preference.
+    bar_request: Option<bool>,
     last_icon_rects: HashMap<&'static str, Rect>,
     last_panel_rects: HashMap<&'static str, Rect>,
 }
@@ -634,11 +637,12 @@ pub fn bar_collapsed(ctx: &egui::Context, id: impl std::hash::Hash) -> Option<bo
 pub fn set_bar_collapsed(ctx: &egui::Context, id: impl std::hash::Hash, collapsed: bool) {
     let state_id = egui::Id::new(("floating_dock", &id));
     ctx.data_mut(|d| {
-        if let Some(mut s) = d.get_temp::<DockState>(state_id) {
-            s.bar_collapsed = collapsed;
-            d.insert_temp(state_id, s);
-        }
+        let mut state = d.get_temp::<DockState>(state_id).unwrap_or_default();
+        state.bar_collapsed = collapsed;
+        state.bar_request = Some(collapsed);
+        d.insert_temp(state_id, state);
     });
+    ctx.request_repaint();
 }
 
 /// Tools hidden from each palette's icon strip — for persisting to prefs.
@@ -1547,7 +1551,7 @@ fn interact_blister(
         reveal || resp.hovered(),
         p.hover_fade,
     );
-    if resp.hovered() || reveal {
+    if resp.hovered() {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     if show_t < 0.01 {
@@ -2942,6 +2946,9 @@ pub fn floating_dock(
             .collect();
         state.bar_collapsed = restore_bar_collapsed;
     }
+    if let Some(collapsed) = state.bar_request.take() {
+        state.bar_collapsed = collapsed;
+    }
     for (panel, open) in std::mem::take(&mut state.panel_requests) {
         if open
             && items
@@ -3064,28 +3071,16 @@ pub fn floating_dock(
         .filter(|id| state.pinned.contains(id) || state.body_preview == Some(*id))
         .or(palette_hover);
 
-    let mut zone_hover = false;
-    if !state.bar_collapsed && bar_rect.width() > 4.0 {
-        let zones = collapse_zone_rects(side, bar_rect, canvas, tokens.palette.collapse_zone);
-        for (i, z) in zones.iter().enumerate() {
-            if z.width() < 6.0 || z.height() < 6.0 {
-                continue;
-            }
-            let shown = egui::Area::new(state_id.with(("cz", i)))
-                .order(egui::Order::Middle)
-                .fixed_pos(z.min)
-                .constrain(false)
-                .show(ctx, |ui| ui.allocate_exact_size(z.size(), Sense::click()));
-            let resp = shown.inner.1;
-            if resp.hovered() {
-                zone_hover = true;
-                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            if resp.clicked() {
-                state.bar_collapsed = true;
-            }
-        }
-    }
+    // The surrounding canvas only reveals the visible handle. Invisible
+    // click-catching Areas here used to hide the entire primary bar when a
+    // person selected/panned beside it, and stole that canvas gesture.
+    let zone_hover = !state.bar_collapsed
+        && bar_rect.width() > 4.0
+        && pointer.is_some_and(|point| {
+            collapse_zone_rects(side, bar_rect, canvas, tokens.palette.collapse_zone)
+                .iter()
+                .any(|zone| zone.width() >= 6.0 && zone.height() >= 6.0 && zone.contains(point))
+        });
     if interact_blister(
         ctx,
         state_id,
@@ -4128,6 +4123,8 @@ fn panel_caption(
 
 #[cfg(test)]
 mod tests {
+    mod collapse;
+
     #[test]
     fn a_settled_pinned_panel_does_not_schedule_another_frame() {
         let ctx = egui::Context::default();

@@ -1551,6 +1551,7 @@ fn edit_mode_drag_moves_a_file_into_the_folder_under_the_cursor() {
     assert!(h.app.journal.can_undo());
 }
 
+mod cache_warming;
 #[cfg(windows)]
 mod delete;
 

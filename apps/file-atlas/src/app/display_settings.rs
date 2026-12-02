@@ -196,7 +196,7 @@ pub(super) fn display_settings_body(
                     2..=200,
                     "LOD full",
                     "%",
-                    "Zoom threshold where thumbnails and creator/owner detail appear",
+                    "Zoom threshold for creator/owner detail; thumbnails stay visible at every zoom",
                     theme.sub,
                 );
             });

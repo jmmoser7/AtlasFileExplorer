@@ -44,6 +44,16 @@ sub-panels are visible), and `parked` (heavyweight canvas snapshot while
 inactive). Filter/search values are still app-global for now; move into
 `TabState` when multi-tab filter memory is needed.
 
+Image presentation belongs to `atlas-shell::folder_map`: ready thumbnails stay
+visible at every zoom, and an individual image whose ordinary projected image
+area exceeds half the canvas uses the original-image tier and hides its file
+details. That gate is independent of panning and of the enlarged layout itself.
+`previews.rs` adapts the shared `atlas_core::preview` workers with bounded GPU
+residency and source-revision/epoch checks. Background thumbnail warming is
+independent of the camera: `cache_warming.rs` retains work refused by a bounded
+queue, and the explicit prewarm discovery worker retries instead of evicting
+earlier files. Queue capacity must never silently truncate a folder's warm plan.
+
 ### Tab lifecycle invariants (multi-tab safety)
 
 The heavyweight workspace (entries, tree, textures, selection…) is a single

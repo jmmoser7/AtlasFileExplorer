@@ -120,7 +120,7 @@ impl SlateApp {
         self.path_preview(key, path, None, desired_px, true, true)
     }
 
-    fn path_preview(
+    pub(super) fn path_preview(
         &mut self,
         key: String,
         path: std::path::PathBuf,

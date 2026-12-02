@@ -314,3 +314,4 @@ fn atlas_display_menu_preserves_form_settings_and_fit_action() {
 }
 
 mod display_domain;
+mod filter_recovery;

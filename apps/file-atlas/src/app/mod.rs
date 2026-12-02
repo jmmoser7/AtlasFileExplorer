@@ -40,6 +40,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
+mod cache_warming;
 mod chrome;
 mod cloud_transfer;
 mod commands;
@@ -47,6 +48,7 @@ mod display_settings;
 mod editprefs;
 mod home;
 mod keyboard;
+mod previews;
 #[cfg(test)]
 mod tests;
 mod ui;
@@ -410,6 +412,22 @@ struct PrewarmTally<'a> {
     cancel: &'a std::sync::atomic::AtomicBool,
 }
 
+/// Discovery runs on its own thread. Keep a refused request there while a
+/// bounded slow lane drains, and leave promptly if the person cancels.
+fn enqueue_prewarm(
+    mut request: ThumbRequest,
+    cancel: &std::sync::atomic::AtomicBool,
+    queue: impl Fn(ThumbRequest) -> Result<(), ThumbRequest>,
+) {
+    while !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        match queue(request) {
+            Ok(()) => return,
+            Err(refused) => request = refused,
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Discovery walk behind `start_prewarm`, extracted so repository creation
 /// is testable. Descends from `dir`, queueing every thumbnail-able file via
 /// `queue`. Portal-sized folders follow [`PrewarmWalkOpts::portal_mode`]:
@@ -524,6 +542,9 @@ fn prewarm_walk(
             } else {
                 queue(req);
             }
+            if tally.cancel.load(Relaxed) {
+                break;
+            }
             tally.queued.fetch_add(1, Relaxed);
             tally.bytes_queued.fetch_add(fe.size, Relaxed);
         }
@@ -537,6 +558,8 @@ type Camera = FolderCam;
 
 struct AtlasMapHost<'a> {
     textures: &'a mut HashMap<u32, (egui::TextureHandle, u64)>,
+    image_previews: &'a mut previews::ImagePreviews,
+    ctx: &'a egui::Context,
     avg_color: &'a [Option<[u8; 3]>],
     thumb_state: &'a mut [ThumbState],
     entries: &'a [FileEntry],
@@ -562,6 +585,13 @@ impl AtlasMapHost<'_> {
 
 impl MapMedia for AtlasMapHost<'_> {
     fn texture(&mut self, file: u32) -> Option<(egui::TextureId, Vec2)> {
+        if let Some(texture) = self
+            .entries
+            .get(file as usize)
+            .and_then(|entry| self.image_previews.texture(entry))
+        {
+            return Some(texture);
+        }
         let (tex, last) = self.textures.get_mut(&file)?;
         *last = self.frame_no;
         Some((tex.id(), tex.size_vec2()))
@@ -569,6 +599,13 @@ impl MapMedia for AtlasMapHost<'_> {
 
     fn avg_color(&self, file: u32) -> Option<[u8; 3]> {
         self.avg_color.get(file as usize).copied().flatten()
+    }
+
+    fn request_full_resolution(&mut self, file: u32) {
+        self.request_preview(file);
+        if let Some(entry) = self.entries.get(file as usize) {
+            self.image_previews.request(entry, self.ctx);
+        }
     }
 
     fn request_preview(&mut self, file: u32) {
@@ -876,9 +913,11 @@ pub struct AtlasApp {
     avg_color: Vec<Option<[u8; 3]>>,
     textures: HashMap<u32, (egui::TextureHandle, u64)>,
     frame_no: u64,
+    image_previews: previews::ImagePreviews,
     thumbs_pending: usize,
     /// Background cache-warming jobs still queued (network cold-cache filler).
     warm_pending: usize,
+    warm_jobs: cache_warming::WarmBacklog,
     /// Post-scan cache audit running on a background thread: `(checked,
     /// total)` progress for the readout bar.
     warm_audit: Option<(std::sync::Arc<std::sync::atomic::AtomicUsize>, usize)>,
@@ -1334,9 +1373,11 @@ impl AtlasApp {
             thumb_state: Vec::new(),
             avg_color: Vec::new(),
             textures: HashMap::new(),
+            image_previews: previews::ImagePreviews::new(),
             frame_no: 0,
             thumbs_pending: 0,
             warm_pending: 0,
+            warm_jobs: cache_warming::WarmBacklog::default(),
             warm_audit: None,
             warm_plan_rx: None,
             shared_cache: None,
@@ -1567,8 +1608,8 @@ impl AtlasApp {
         std::thread::spawn(move || {
             prewarm_walk(
                 dir,
-                &|req| pool.request_slow(req),
-                &|req| pool.request_slow_deferred(req),
+                &|req| enqueue_prewarm(req, &cancel, |r| pool.request_slow(r)),
+                &|req| enqueue_prewarm(req, &cancel, |r| pool.request_slow_deferred(r)),
                 PrewarmWalkOpts {
                     portal_mode,
                     portal_threshold,
@@ -1747,6 +1788,9 @@ impl AtlasApp {
                 // from a file whose bytes were not here yet.
                 self.thumb_state[i] = ThumbState::NotAsked;
                 self.textures.remove(&id);
+                if let Some(entry) = self.entries.get(i) {
+                    self.image_previews.forget(&entry.path);
+                }
             }
         }
         let Some(job) = &self.cloud_dl else {
@@ -1846,8 +1890,10 @@ impl AtlasApp {
     /// discarded instead of landing on the wrong cards.
     fn new_epoch(&mut self) {
         self.generation += 1;
+        self.image_previews.clear();
         self.thumbs_pending = 0;
         self.warm_pending = 0;
+        self.warm_jobs.clear();
         self.thumbs.retain_generation(self.generation);
         self.scan_hold = None;
     }
@@ -2172,6 +2218,10 @@ impl AtlasApp {
     /// Snapshot the live canvas into the active tab so a later return can
     /// restore it without a full reload.
     fn park_active_workspace(&mut self) {
+        self.warm_jobs.clear();
+        self.warm_pending = 0;
+        self.warm_audit = None;
+        self.warm_plan_rx = None;
         if self.tabs.is_empty() {
             return;
         }
@@ -2587,6 +2637,7 @@ impl AtlasApp {
     /// `warm_plan_rx`; on-demand requests always win inside the pool.
     fn queue_cache_warming(&mut self) {
         self.warm_pending = 0;
+        self.warm_jobs.clear();
         let generation = self.generation;
         let pool = self.thumbs.clone();
         let shared = self.shared_cache.clone();
@@ -2969,15 +3020,13 @@ impl AtlasApp {
                 self.warm_plan_rx = None;
                 self.warm_audit = None;
                 if plan.generation == self.generation {
-                    self.warm_pending = plan.requests.len();
+                    self.warm_jobs.replace(plan.generation, plan.requests);
+                    self.warm_pending = self.warm_jobs.remaining();
                     if self.warm_pending > 0 {
                         eprintln!(
                             "[atlas] warming thumbnail cache for {} files in background",
                             self.warm_pending
                         );
-                    }
-                    for req in plan.requests {
-                        self.thumbs.request_warm(req);
                     }
                 }
             }
@@ -3115,13 +3164,14 @@ impl AtlasApp {
                     }
                     continue;
                 }
-                if res.warm {
-                    self.warm_pending = self.warm_pending.saturating_sub(1);
-                } else {
-                    self.thumbs_pending = self.thumbs_pending.saturating_sub(1);
-                }
                 if res.generation != self.generation {
                     continue;
+                }
+                if res.warm {
+                    self.warm_jobs.complete(res.generation, res.id);
+                    self.warm_pending = self.warm_jobs.remaining();
+                } else {
+                    self.thumbs_pending = self.thumbs_pending.saturating_sub(1);
                 }
                 let id = res.id as usize;
                 if id >= self.thumb_state.len() {
@@ -3200,6 +3250,10 @@ impl AtlasApp {
                 }
             }
         }
+
+        self.warm_jobs
+            .refill(|request| self.thumbs.try_request_warm(request));
+        self.warm_pending = self.warm_jobs.remaining();
 
         // Watcher events, admitted on a budget (see `fs_backlog`). Overflow
         // or a Rescan arms one quiet refresh instead of a storm of upserts.
@@ -3794,6 +3848,7 @@ impl AtlasApp {
 
     /// Apply a watcher upsert that has already been `stat_file`'d off-thread.
     fn apply_upserted_entry(&mut self, fe: FileEntry) {
+        self.image_previews.retry(&fe.path);
         let Some(root) = self.root.clone() else {
             return;
         };
@@ -3821,6 +3876,7 @@ impl AtlasApp {
                     self.thumb_state[i as usize] = ThumbState::NotAsked;
                     self.avg_color[i as usize] = None;
                     self.textures.remove(&i);
+                    self.image_previews.forget(&slot.path);
                 }
                 if structural {
                     self.tree_dirty = true;
@@ -3866,6 +3922,7 @@ impl AtlasApp {
                         // Dead cards never paint again: free the GPU texture
                         // now instead of waiting for LRU pressure.
                         self.textures.remove(&i);
+                        self.image_previews.forget(&path);
                         self.tree_dirty = true;
                         self.filter_dirty = true;
                     }
@@ -4798,6 +4855,7 @@ impl AtlasApp {
     /// test harness can pump frames without an eframe window.
     fn update_app(&mut self, ctx: &egui::Context) {
         self.frame_no += 1;
+        self.image_previews.begin_frame(ctx, self.frame_no);
         {
             let _span = atlas_core::session_log::span("atlas.theme");
             if let Some(p) = ctx.pointer_latest_pos() {
@@ -4971,7 +5029,11 @@ impl AtlasApp {
             || self.cloud_audit.is_some();
         if busy {
             ctx.request_repaint_after(Duration::from_millis(33));
-        } else if self.warm_pending > 0 || self.prewarm.is_some() || self.warm_plan_rx.is_some() {
+        } else if self.warm_pending > 0 {
+            // Bounded warming is refilled from completions. A 500ms idle tick
+            // would limit an otherwise-fast local cache to 48 files/second.
+            ctx.request_repaint_after(Duration::from_millis(33));
+        } else if self.prewarm.is_some() || self.warm_plan_rx.is_some() {
             // Keep draining warm results, but at a relaxed cadence.
             ctx.request_repaint_after(Duration::from_millis(500));
         }
@@ -5144,7 +5206,7 @@ impl AtlasApp {
                 detail = Some(if self.minimap_on { "on" } else { "off" }.into());
             }
             "canvas.search" => {
-                self.focus_search();
+                self.focus_search(ctx);
                 return;
             }
             "canvas.cycle_next" => {
@@ -5355,18 +5417,18 @@ impl AtlasApp {
         Some(e.name.clone())
     }
 
-    /// Ctrl+F: caret into the Filters-dock search field. If that panel isn't
-    /// open (the dock exposes no programmatic-open API), a small floating
-    /// search popover bound to the same query appears instead.
-    fn focus_search(&mut self) {
+    /// Ctrl+F explicitly recovers the Filters dashboard and primary icons,
+    /// then puts the caret in its real search field. Ordinary frames retain
+    /// the person's hidden/collapsed chrome preferences.
+    fn focus_search(&mut self, ctx: &egui::Context) {
         if self.at_home {
             return;
         }
         self.active_chrome_mut()
             .set_tool(chrome::ToolPanel::BasicFilters, true);
-        if self.search_field_frame + 1 < self.frame_no {
-            self.search_popup_open = true;
-        }
+        atlas_shell::dock::set_panel_open(ctx, "file_atlas_tools", "filters", true);
+        atlas_shell::dock::set_bar_collapsed(ctx, "file_atlas_tools", false);
+        self.search_popup_open = false;
         self.focus_search_field = true;
     }
 
@@ -5927,6 +5989,8 @@ impl AtlasApp {
             {
                 let mut host = AtlasMapHost {
                     textures: &mut self.textures,
+                    image_previews: &mut self.image_previews,
+                    ctx: ui.ctx(),
                     avg_color: &self.avg_color,
                     thumb_state: &mut self.thumb_state,
                     entries: &self.entries,
@@ -7828,6 +7892,43 @@ mod prewarm_tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::Mutex;
+
+    #[test]
+    fn prewarm_retries_the_same_file_under_backpressure_and_honors_cancel() {
+        let request = || ThumbRequest {
+            id: 7,
+            generation: atlas_core::thumbs::PINNED_GENERATION,
+            path: PathBuf::from("offscreen.png"),
+            key: "offscreen".into(),
+            color_only: false,
+            shared_dir: None,
+            src_bytes: 12,
+            pdf_page: None,
+        };
+        let cancel = AtomicBool::new(false);
+        let attempts = std::cell::Cell::new(0);
+        enqueue_prewarm(request(), &cancel, |req| {
+            assert_eq!(req.key, "offscreen");
+            attempts.set(attempts.get() + 1);
+            if attempts.get() < 3 {
+                Err(req)
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(attempts.get(), 3);
+        attempts.set(0);
+        enqueue_prewarm(request(), &cancel, |req| {
+            attempts.set(attempts.get() + 1);
+            cancel.store(true, Ordering::Relaxed);
+            Err(req)
+        });
+        assert_eq!(
+            attempts.get(),
+            1,
+            "cancellation must release a waiting discovery worker"
+        );
+    }
 
     fn make_project(root: &std::path::Path, name: &str) -> PathBuf {
         let project = root.join(name);

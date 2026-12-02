@@ -91,6 +91,13 @@ pub const HOT_QUEUE_CAP: usize = 512;
 /// Background warm jobs after a scan. Oldest are dropped once the cap is hit;
 /// on-demand (hot) requests are unaffected.
 pub const WARM_QUEUE_CAP: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WarmAdmission {
+    Queued,
+    AlreadyQueued,
+    Stale,
+}
 /// Overnight / explicit pre-warm queue.
 pub const SLOW_QUEUE_CAP: usize = 8192;
 
@@ -203,7 +210,13 @@ pub fn cache_key_page(rel: &str, size: u64, mtime: i64, page: Option<u16>) -> St
         None | Some(0) => String::new(),
         Some(p) => format!("|p{p}"),
     };
-    let s = format!("{rel}|{size}|{mtime}{page_suffix}|{CACHE_KEY_VERSION}");
+    // Earlier releases could cache shell icons as real Adobe previews. Assign
+    // these sources a new recipe in both cache tiers, keeping other warm keys.
+    let adobe_document = rel.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty() && !stem.ends_with(['/', '\\']) && crate::adobe::handles(ext)
+    });
+    let recipe = if adobe_document { "|adobe-1" } else { "" };
+    let s = format!("{rel}|{size}|{mtime}{page_suffix}|{CACHE_KEY_VERSION}{recipe}");
     format!(
         "{:016x}{:016x}",
         fnv64(s.as_bytes(), 0xcbf29ce484222325),
@@ -320,43 +333,51 @@ impl ThumbPool {
         self.cache_dir.join(cache_filename(key, source)).is_file()
     }
 
-    /// Queue a background cache-warming job. Runs only when hot requests are
-    /// idle enough, capped at WARM_CONCURRENCY parallel jobs.
+    /// Best-effort compatibility entry. Complete-corpus callers retain refused
+    /// work and use `try_request_warm` instead. Admitted jobs are never evicted.
     pub fn request_warm(&self, req: ThumbRequest) {
-        if req.generation != self.shared.active_generation.load(Ordering::Relaxed) {
-            return;
-        }
+        let _ = self.try_request_warm(req);
+    }
+
+    /// Queue bounded, lower-priority work without shedding an older file.
+    /// Full returns ownership of the request so a caller can refill later.
+    pub fn try_request_warm(&self, req: ThumbRequest) -> Result<WarmAdmission, ThumbRequest> {
         let mut q = self.shared.queue.lock().unwrap();
-        if q.warm.iter().any(|r| r.key == req.key) {
-            return;
+        let result = admit_warm(
+            &mut q.warm,
+            req,
+            self.shared.active_generation.load(Ordering::Relaxed),
+        );
+        if matches!(result, Ok(WarmAdmission::Queued)) {
+            self.shared.cv.notify_one();
         }
-        q.warm.push_back(req);
-        while q.warm.len() > WARM_QUEUE_CAP {
-            q.warm.pop_front();
-        }
-        self.shared.cv.notify_one();
+        result
     }
 
     /// Queue an overnight pre-warm job (PINNED_GENERATION): survives root
     /// changes, runs at the lowest priority and concurrency.
-    pub fn request_slow(&self, req: ThumbRequest) {
-        let mut q = self.shared.queue.lock().unwrap();
-        q.slow.push_back(req);
-        while q.slow.len() > SLOW_QUEUE_CAP {
-            q.slow.pop_front();
-        }
-        self.shared.cv.notify_one();
+    pub fn request_slow(&self, req: ThumbRequest) -> Result<(), ThumbRequest> {
+        self.enqueue_slow(req, false)
     }
 
     /// Like [`Self::request_slow`], but behind the normal slow queue — used for
     /// portal-sized folders (e.g. video frame sequences with near-identical thumbs).
-    pub fn request_slow_deferred(&self, req: ThumbRequest) {
+    pub fn request_slow_deferred(&self, req: ThumbRequest) -> Result<(), ThumbRequest> {
+        self.enqueue_slow(req, true)
+    }
+
+    // Return ownership under pressure. The discovery worker retries rather
+    // than silently losing already-counted files at the queue ceiling.
+    fn enqueue_slow(&self, req: ThumbRequest, deferred: bool) -> Result<(), ThumbRequest> {
         let mut q = self.shared.queue.lock().unwrap();
-        q.slow_deferred.push_back(req);
-        while q.slow_deferred.len() > SLOW_QUEUE_CAP {
-            q.slow_deferred.pop_front();
-        }
+        let queue = if deferred {
+            &mut q.slow_deferred
+        } else {
+            &mut q.slow
+        };
+        admit_slow(queue, req)?;
         self.shared.cv.notify_one();
+        Ok(())
     }
 
     /// Current cap on concurrent pre-warm jobs.
@@ -576,6 +597,32 @@ fn pop_preferred_warm(warm: &mut VecDeque<ThumbRequest>) -> ThumbRequest {
     }
 }
 
+fn admit_slow(queue: &mut VecDeque<ThumbRequest>, req: ThumbRequest) -> Result<(), ThumbRequest> {
+    if queue.len() >= SLOW_QUEUE_CAP {
+        return Err(req);
+    }
+    queue.push_back(req);
+    Ok(())
+}
+
+fn admit_warm(
+    queue: &mut VecDeque<ThumbRequest>,
+    req: ThumbRequest,
+    generation: u64,
+) -> Result<WarmAdmission, ThumbRequest> {
+    if req.generation != generation {
+        return Ok(WarmAdmission::Stale);
+    }
+    if queue.iter().any(|queued| queued.key == req.key) {
+        return Ok(WarmAdmission::AlreadyQueued);
+    }
+    if queue.len() >= WARM_QUEUE_CAP {
+        return Err(req);
+    }
+    queue.push_back(req);
+    Ok(WarmAdmission::Queued)
+}
+
 /// Trim `hot` down to `cap` entries by removing the *oldest* requests
 /// (front of the LIFO vec), returning them so the caller can report each as
 /// a dropped result.
@@ -621,7 +668,7 @@ fn cache_filename(key: &str, source: &Path) -> String {
 /// extractors; the shell often returns only a scaled file-type icon via
 /// `SIIGBF_RESIZETOFIT`.
 fn prefers_builtin_extractor(ext: &str) -> bool {
-    ext == "pdf" || ext == "svg" || crate::office::is_ooxml(ext)
+    ext == "pdf" || ext == "svg" || crate::office::is_ooxml(ext) || crate::adobe::handles(ext)
 }
 
 /// Choose the best thumbnail source for a file on cache miss.
@@ -647,7 +694,7 @@ fn extract_thumbnail(path: &Path, pdf_page: Option<u16>) -> Option<Extracted> {
         fallback_thumbnail(path, &ext, pdf_page)
             .map(Extracted::real)
             .or_else(|| shell_thumbnail_cached_only(path).map(Extracted::real))
-            .or_else(|| pdf_shell_fallback(&ext, path))
+            .or_else(|| builtin_shell_fallback(&ext, path))
     } else if crate::rasterthumb::handles(&ext) {
         crate::rasterthumb::thumbnail(path, THUMB_PX as u32)
             .map(Extracted::real)
@@ -728,12 +775,12 @@ impl Extracted {
     }
 }
 
-/// Last-resort shell extraction for PDFs pdfium could not render. Explorer
+/// Last-resort shell extraction for PDFs or Adobe files without built-in previews. Explorer
 /// sometimes has a real cached/extracted page even when pdfium fails (XFA,
 /// odd encodings, password prompts). A generic type icon is still better
 /// than an eternal loading placeholder.
-fn pdf_shell_fallback(ext: &str, path: &Path) -> Option<Extracted> {
-    if ext == "pdf" {
+fn builtin_shell_fallback(ext: &str, path: &Path) -> Option<Extracted> {
+    if ext == "pdf" || crate::adobe::handles(ext) {
         shell_thumbnail(path)
     } else {
         None
@@ -753,6 +800,7 @@ fn fallback_thumbnail(
         "3dm" | "3dmbak" => crate::threedm::embedded_preview(path),
         "pdf" => crate::pdf::thumbnail_page(path, pdf_page.unwrap_or(0), THUMB_PX),
         "svg" => crate::svg::thumbnail(path, THUMB_PX as u32),
+        e if crate::adobe::handles(e) => crate::adobe::thumbnail(path, THUMB_PX as u32),
         e if crate::office::is_ooxml(e) => crate::office::embedded_thumbnail(path),
         _ => None,
     }
@@ -991,6 +1039,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn full_prewarm_lanes_return_work_instead_of_losing_older_files() {
+        let request = |id| ThumbRequest {
+            id,
+            generation: PINNED_GENERATION,
+            path: PathBuf::from("fixture.png"),
+            key: format!("fixture-{id}"),
+            color_only: false,
+            shared_dir: None,
+            src_bytes: 1,
+            pdf_page: None,
+        };
+        for _lane in ["normal", "deferred"] {
+            let mut queue = (0..SLOW_QUEUE_CAP as u32)
+                .map(request)
+                .collect::<VecDeque<_>>();
+            let retained = admit_slow(&mut queue, request(SLOW_QUEUE_CAP as u32))
+                .expect_err("full prewarm lane must return ownership for retry");
+            assert_eq!(queue.len(), SLOW_QUEUE_CAP);
+            assert_eq!(
+                queue.front().unwrap().id,
+                0,
+                "oldest offscreen work was lost"
+            );
+            queue.pop_front();
+            assert!(admit_slow(&mut queue, retained).is_ok());
+            assert_eq!(queue.back().unwrap().id, SLOW_QUEUE_CAP as u32);
+        }
+    }
+
+    #[test]
     fn project_cache_discovery_uses_template_anchor() {
         let root = std::env::temp_dir().join(format!("nfa_pc_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -1144,6 +1222,37 @@ mod tests {
     }
 
     #[test]
+    fn adobe_previews_retire_old_shell_keys_and_preserve_other_warmed_files() {
+        // The exact published v5 recipe, including size and mtime.
+        let old_key = |path: &str| {
+            let source = format!("{path}|100|1|5");
+            format!(
+                "{:016x}{:016x}",
+                fnv64(source.as_bytes(), 0xcbf29ce484222325),
+                fnv64(source.as_bytes(), 0x9e3779b97f4a7c15)
+            )
+        };
+        for path in [
+            "artwork.psd",
+            "posters/PROOF.PSB",
+            r"drawings\layer.Ai",
+            "LAYOUT.InDd",
+        ] {
+            assert_ne!(cache_key(path, 100, 1), old_key(path), "{path}");
+        }
+        for path in [
+            "photos/lake.png",
+            "alpha.WebP",
+            "docs/a.pdf",
+            r"folder.psd\untyped",
+            "nested/scale.psd.jpg",
+            r"folder\.psd",
+        ] {
+            assert_eq!(cache_key(path, 100, 1), old_key(path), "{path}");
+        }
+    }
+
+    #[test]
     fn warm_queue_caps_and_dedupes_keys() {
         let pool = ThumbPool::new();
         let stub = |id: u32, key: &str| ThumbRequest {
@@ -1162,6 +1271,51 @@ mod tests {
         pool.request_warm(stub(1, "k1"));
         let n = pool.shared.queue.lock().unwrap().warm.len();
         assert!(n <= WARM_QUEUE_CAP, "warm queue grew to {n}");
+    }
+
+    #[test]
+    fn full_warm_queue_returns_new_work_without_discarding_an_admitted_file() {
+        let mut queue = VecDeque::new();
+        let request = |id: u32| ThumbRequest {
+            id,
+            generation: 9,
+            path: PathBuf::from("offscreen.png"),
+            key: format!("offscreen-{id}"),
+            color_only: false,
+            shared_dir: None,
+            src_bytes: 0,
+            pdf_page: None,
+        };
+        for id in 0..WARM_QUEUE_CAP as u32 {
+            assert_eq!(
+                admit_warm(&mut queue, request(id), 9).ok(),
+                Some(WarmAdmission::Queued)
+            );
+        }
+        let retry = admit_warm(&mut queue, request(WARM_QUEUE_CAP as u32), 9).unwrap_err();
+        assert_eq!(
+            queue.front().unwrap().id,
+            0,
+            "the oldest offscreen file must survive pressure"
+        );
+        assert_eq!(queue.len(), WARM_QUEUE_CAP);
+        assert_eq!(
+            admit_warm(&mut queue, request(1), 9).ok(),
+            Some(WarmAdmission::AlreadyQueued)
+        );
+        assert_eq!(
+            admit_warm(&mut queue, request(99), 8).ok(),
+            Some(WarmAdmission::Stale)
+        );
+        let first = queue.pop_front().unwrap().id;
+        assert_eq!(
+            admit_warm(&mut queue, retry, 9).ok(),
+            Some(WarmAdmission::Queued)
+        );
+        let completed: std::collections::HashSet<_> = std::iter::once(first)
+            .chain(queue.into_iter().map(|r| r.id))
+            .collect();
+        assert_eq!(completed.len(), WARM_QUEUE_CAP + 1);
     }
 
     /// The bug this guards: for months every cached thumbnail for a set of
@@ -1231,17 +1385,20 @@ mod tests {
         assert!(prefers_builtin_extractor("svg"));
         assert!(prefers_builtin_extractor("pptx"));
         assert!(prefers_builtin_extractor("docx"));
+        for extension in ["psd", "psb", "ai", "indd"] {
+            assert!(prefers_builtin_extractor(extension));
+        }
         assert!(!prefers_builtin_extractor("ppt"));
         assert!(!prefers_builtin_extractor("png"));
     }
 
     #[test]
-    fn pdf_shell_fallback_only_applies_to_pdf() {
+    fn builtin_shell_fallback_does_not_apply_to_office() {
         let dir = std::env::temp_dir().join(format!("nfa_pdf_fb_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let pptx = dir.join("deck.pptx");
         std::fs::write(&pptx, b"not a zip").unwrap();
-        assert!(pdf_shell_fallback("pptx", &pptx).is_none());
+        assert!(builtin_shell_fallback("pptx", &pptx).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
